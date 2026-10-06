@@ -1,3 +1,4 @@
+pub mod actq;
 pub mod attention;
 pub mod elementwise;
 pub mod embedding;

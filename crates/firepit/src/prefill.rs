@@ -14,6 +14,7 @@ use cuda_async::device_operation::DeviceOp;
 use cutile::api::{self, DeviceOpReshape};
 use cutile::tensor::{IntoPartition, PartitionMut, Reshape, Tensor, TensorView};
 use cutile::tile_kernel::{TileKernel, ToHostVecOp};
+use firepit_kernels::actq::{ActivationQuant, fake_quantize};
 use firepit_kernels::attention::DEFAULT_PREFILL_TILE;
 use firepit_kernels::gemm::{
     DEFAULT_GEMM_TILE, DEFAULT_GROUPED_GEMM_TILE, GemmTile, fp8_gemm_view, fp8_grouped_gemm_view,
@@ -26,6 +27,7 @@ use firepit_kernels::weights::Weight;
 use firepit_kernels::{attention, embedding, gdn, gdn_chunk, moe, rope, swiglu};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 const CHUNK: usize = gdn_chunk::DEFAULT_CHUNK_SIZE;
 const BLOCK: usize = gdn_chunk::DEFAULT_BLOCK_SIZE;
@@ -390,13 +392,48 @@ fn gemm_tile(cols: usize, rows: usize, grouped: bool) -> GemmTile {
     tile
 }
 
+fn activation_quant(weight: &Weight) -> Result<Option<ActivationQuant>> {
+    static TARGETS: OnceLock<std::result::Result<(bool, bool), String>> = OnceLock::new();
+    let targets = TARGETS.get_or_init(|| match std::env::var("FIREPIT_ACTQ").as_deref() {
+        Err(_) => Ok((false, false)),
+        Ok("fp8") => Ok((true, false)),
+        Ok("nvfp4") => Ok((false, true)),
+        Ok("both") => Ok((true, true)),
+        Ok(other) => Err(format!("FIREPIT_ACTQ={other}: expected fp8, nvfp4 or both")),
+    });
+    let (fp8, nvfp4) = targets.clone()?;
+    Ok(match weight {
+        Weight::Fp8(_) if fp8 => Some(ActivationQuant::Mxfp8),
+        Weight::Nvfp4(_) if nvfp4 => Some(ActivationQuant::Nvfp4),
+        _ => None,
+    })
+}
+
+fn quantized_input(
+    weight: &Weight,
+    x: &TensorView<'_, f32>,
+    stream: &Stream,
+) -> Result<Option<Tensor<f32>>> {
+    Ok(match activation_quant(weight)? {
+        Some(quant) => Some(fake_quantize(quant, x, stream)?),
+        None => None,
+    })
+}
+
 fn prefill_gemm(
     weight: &Weight,
     rows: Range<usize>,
     x: &TensorView<'_, f32>,
     target: &mut Tensor<f32>,
+    stream: &Stream,
     sink: &mut impl Sink,
 ) -> Result<()> {
+    let quantized = quantized_input(weight, x, stream)?;
+    let quantized = match &quantized {
+        Some(tensor) => Some(tensor.view(&[x.shape()[0] as usize, x.shape()[1] as usize])?),
+        None => None,
+    };
+    let x = quantized.as_ref().unwrap_or(x);
     let tile = gemm_tile(x.shape()[1] as usize, rows.len(), false);
     let y = target
         .slice_mut(&[0..x.shape()[0] as usize, rows.clone()])?
@@ -692,7 +729,7 @@ fn run_inner(
                             gemv(w, &x, target.partition([1, tile.rows]), tile).submit(sink)?;
                         } else {
                             let selected = shaped.slice(&[plan.scored.outer(), 0..cols])?;
-                            prefill_gemm(w, 0..output_rows, &selected, target, sink)?;
+                            prefill_gemm(w, 0..output_rows, &selected, target, stream, sink)?;
                         }
                     } else {
                         let x = source.view(&[rows, cols])?;
@@ -703,7 +740,7 @@ fn run_inner(
                             _ => vec![0..output_rows],
                         };
                         for part in parts {
-                            prefill_gemm(w, part, &x, target, sink)?;
+                            prefill_gemm(w, part, &x, target, stream, sink)?;
                         }
                     }
                 }
@@ -1146,10 +1183,17 @@ fn run_special(
             let target = &mut plan.buffers[Slot::ExpertUp.index()];
             let y = target.slice_mut(&[0..count, 0..2 * m.intermediate()])?;
             let tile = gemm_tile(d.hidden(), 2 * m.intermediate(), true);
-            match &model.layers[layer].moe.gate_up {
+            let weight = &model.layers[layer].moe.gate_up;
+            let quantized = quantized_input(weight, &x, stream)?;
+            let quantized = match &quantized {
+                Some(tensor) => Some(tensor.view(&[x.shape()[0] as usize, x.shape()[1] as usize])?),
+                None => None,
+            };
+            let x = quantized.as_ref().unwrap_or(&x);
+            match weight {
                 Weight::Dense(w) => grouped_gemm_view(
                     w,
-                    &x,
+                    x,
                     y.partition([tile.m, tile.n]),
                     layout,
                     2 * m.intermediate(),
@@ -1158,7 +1202,7 @@ fn run_special(
                 .submit(sink)?,
                 Weight::Fp8(w) => fp8_grouped_gemm_view(
                     w,
-                    &x,
+                    x,
                     y.partition([tile.m, tile.n]),
                     layout,
                     2 * m.intermediate(),
@@ -1167,7 +1211,7 @@ fn run_special(
                 .submit(sink)?,
                 Weight::Nvfp4(w) => nvfp4_grouped_gemm_view(
                     w,
-                    &x,
+                    x,
                     y.partition([tile.m, tile.n]),
                     layout,
                     2 * m.intermediate(),
@@ -1185,10 +1229,17 @@ fn run_special(
             let x = source.slice(&[0..count, 0..m.intermediate()])?;
             let y = target.slice_mut(&[0..count, 0..d.hidden()])?;
             let tile = gemm_tile(m.intermediate(), d.hidden(), true);
-            match &model.layers[layer].moe.down {
+            let weight = &model.layers[layer].moe.down;
+            let quantized = quantized_input(weight, &x, stream)?;
+            let quantized = match &quantized {
+                Some(tensor) => Some(tensor.view(&[x.shape()[0] as usize, x.shape()[1] as usize])?),
+                None => None,
+            };
+            let x = quantized.as_ref().unwrap_or(&x);
+            match weight {
                 Weight::Dense(w) => grouped_gemm_view(
                     w,
-                    &x,
+                    x,
                     y.partition([tile.m, tile.n]),
                     layout,
                     d.hidden(),
@@ -1197,7 +1248,7 @@ fn run_special(
                 .submit(sink)?,
                 Weight::Fp8(w) => fp8_grouped_gemm_view(
                     w,
-                    &x,
+                    x,
                     y.partition([tile.m, tile.n]),
                     layout,
                     d.hidden(),
@@ -1206,7 +1257,7 @@ fn run_special(
                 .submit(sink)?,
                 Weight::Nvfp4(w) => nvfp4_grouped_gemm_view(
                     w,
-                    &x,
+                    x,
                     y.partition([tile.m, tile.n]),
                     layout,
                     d.hidden(),
