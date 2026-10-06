@@ -39,7 +39,7 @@ mod kernels {
         let part_w = w.partition(shape![BN, BK]);
         let part_x_scales = x_scales.partition(shape![BM, BK_SCALES]);
         let part_w_scales = w_scales.partition(shape![BN, BK_SCALES]);
-        let mut acc = constant(0.0f32, shape![BM, BN]);
+        let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
         for k_tile in 0i32..num_tiles(&part_x, 1) {
             let tile_x = part_x.load([pid.0, k_tile]);
             let tile_w = part_w.load([pid.1, k_tile]).transpose();
@@ -77,7 +77,7 @@ mod kernels {
         let part_w = w.partition(shape![BN, BK_PACKED]);
         let part_x_scales = x_scales.partition(shape![BM, BK_SCALES]);
         let part_w_scales = w_scales.partition(shape![BN, BK_SCALES]);
-        let mut acc = constant(0.0f32, shape![BM, BN]);
+        let mut acc: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
         for k_tile in 0i32..num_tiles(&part_x, 1) {
             let tile_x = part_x.load([pid.0, k_tile]).unpack(shape![BM, BK]);
             let tile_w = part_w
@@ -88,7 +88,8 @@ mod kernels {
             let tile_w_scales = part_w_scales.load([row_tile, k_tile]).transpose();
             acc = mmaf_scaled(tile_x, tile_w, acc, tile_x_scales, tile_w_scales);
         }
-        y.store(acc * broadcast_scalar(alpha, y.shape()));
+        let alpha: Tile<f32, { [BM, BN] }> = alpha.broadcast(shape![BM, BN]);
+        y.store(acc * alpha);
     }
 }
 

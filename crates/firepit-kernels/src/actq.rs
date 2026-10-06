@@ -26,7 +26,8 @@ mod kernels {
         let amax: Tile<f32, { [G] }> = reduce_max(absf(x), 1i32);
         let amax: Tile<f32, { [G] }> = amax.reshape(shape![G]);
         let bits: Tile<i32, { [G] }> = bitcast(amax);
-        let exponent: Tile<i32, { [G] }> = bits & constant(0x7F80_0000i32, shape![G]);
+        let exponent_mask: Tile<i32, { [G] }> = constant(0x7F80_0000i32, shape![G]);
+        let exponent: Tile<i32, { [G] }> = bits & exponent_mask;
         let floor_power: Tile<f32, { [G] }> = bitcast(exponent);
         let element_power: Tile<f32, { [G] }> = constant(256.0f32, shape![G]);
         let smallest_bits: Tile<i32, { [G] }> = constant(0x0040_0000i32, shape![G]);
@@ -72,9 +73,11 @@ mod kernels {
         let amax: Tile<f32, { [G] }> = reduce_max(absf(x), 1i32);
         let amax: Tile<f32, { [G] }> = amax.reshape(shape![G]);
         let global = tensor_scale.broadcast(shape![G]);
-        let block = amax / (constant(6.0f32, shape![G]) * global);
+        let e2m1_max: Tile<f32, { [G] }> = constant(6.0f32, shape![G]);
+        let block = amax / (e2m1_max * global);
         let one: Tile<f32, { [G] }> = constant(1.0f32, shape![G]);
-        let block = select(eq_tile(block, constant(0.0f32, shape![G])), one, block);
+        let nothing: Tile<f32, { [G] }> = constant(0.0f32, shape![G]);
+        let block = select(eq_tile(block, nothing), one, block);
         let block_low: Tile<f32, { [G] }> = constant(0.001953125f32, shape![G]);
         let block_high: Tile<f32, { [G] }> = constant(448.0f32, shape![G]);
         let block = select(
