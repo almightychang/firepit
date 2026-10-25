@@ -45,7 +45,9 @@ mod kernels {
         let slots: Tile<i32, { [CHANNEL_TILE, KERNEL_TILE] }> =
             columns.broadcast(shape![CHANNEL_TILE, KERNEL_TILE]);
         let mut shifted: Tile<f32, { [CHANNEL_TILE, KERNEL_TILE] }> = window;
-        // KERNEL >= 2 keeps this const range non-empty (issues/cutile-rs/006).
+        // CAVEAT: cuTile JIT rejects an empty const-bound loop whose induction variable
+        // indexes an extract ("cuda_tile.assume: bounded endpoints must be ordered").
+        // KERNEL >= 2 keeps this range non-empty.
         for slot in 0i32..(KERNEL - 1i32) {
             let next: Tile<f32, { [CHANNEL_TILE, 1] }> =
                 extract(window, [scalar_to_tile(0i32), scalar_to_tile(slot + 1i32)]);
@@ -111,7 +113,9 @@ mod kernels {
                 .store(activated.reshape(shape![1, CHANNEL_TILE]), [time, 0]);
 
             let mut shifted = window;
-            // KERNEL >= 2 keeps this const range non-empty (issues/cutile-rs/006).
+            // CAVEAT: cuTile JIT rejects an empty const-bound loop whose induction variable
+            // indexes an extract ("cuda_tile.assume: bounded endpoints must be ordered").
+            // KERNEL >= 2 keeps this range non-empty.
             for slot in 0i32..(KERNEL - 1i32) {
                 let next: Tile<f32, { [CHANNEL_TILE, 1] }> =
                     extract(window, [scalar_to_tile(0i32), scalar_to_tile(slot + 1i32)]);

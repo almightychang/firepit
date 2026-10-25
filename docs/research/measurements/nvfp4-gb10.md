@@ -13,7 +13,7 @@
 | PPL (HF bf16 5.744) | 5.744 | 5.763 | 5.862 |
 
 - 테스트: nvfp4_oracle(극단값 포함), ModelOpt dequant 비트 비교, 2층 엔진 prefill/decode, 기존 FP8·GEMM·MoE 테스트 통과.
-- 1차 실행에서 NVFP4 GEMV가 JIT 타입 오류로 실패했다(cuTile 결함 의심, issues/cutile-rs/007). reduce 결과를 reshape하는 우회로 해결.
+- 1차 실행에서 NVFP4 GEMV가 JIT 타입 오류로 실패했다(CAVEAT: cuTile이 const generic shape의 `reduce_sum` 결과와 같은 shape tile 사이의 binary op를 거부한다. NVIDIA/cuda-rust#1407, 수정 PR #1529). reduce 결과를 reshape하는 우회로 해결.
 - ModelOpt의 E2M1 표는 코드 0b1000을 +0으로 둔다.
 - 품질 손실이 FP8의 약 6배다. lm_head까지 4비트인 구성의 영향이 섞여 있으며 기여를 분리하지 않았다.
 
